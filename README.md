@@ -11,7 +11,7 @@ pip install agentline
 ```python
 from agentline import Agentline
 
-agent = Agentline(api_key="ag_live_...", base_url="https://your-agentline-project.vercel.app")
+agent = Agentline(api_key="ag_live_...")
 code = agent.get_verification_code("+18005551234", timeout=120)
 ```
 
