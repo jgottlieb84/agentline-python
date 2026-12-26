@@ -10,16 +10,19 @@ in three lines of code:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import re
 import time
 from dataclasses import dataclass, fields
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from datetime import datetime, timezone
 
 import httpx
 
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "Agentline",
@@ -29,6 +32,7 @@ __all__ = [
     "CallResult",
     "EmailAddress",
     "EmailMessageResult",
+    "verify_webhook",
 ]
 
 DEFAULT_BASE_URL = "https://www.agentline.co"
@@ -45,6 +49,9 @@ class SMSMessage:
     body: str
     extracted_code: str | None
     created_at: str
+    status: str | None = None
+    error: str | None = None
+    media: list[dict] | None = None
 
 
 @dataclass
@@ -90,6 +97,9 @@ class EmailMessageResult:
     created_at: str
 
 
+ENDED_CALL_STATUSES = {"completed", "failed", "no_answer", "busy", "canceled", "cancelled", "voicemail"}
+
+
 class AgentlineError(Exception):
     """Base exception for Agentline SDK errors."""
 
@@ -97,6 +107,27 @@ class AgentlineError(Exception):
         super().__init__(message)
         self.status_code = status_code
         self.response = response
+
+
+def verify_webhook(secret: str, body: bytes, signature: str, tolerance: int = 300) -> dict:
+    """Check a webhook's `Agentline-Signature` header and return the event.
+
+    Pass the raw request body, before any JSON parsing. Raises ValueError if
+    the signature is wrong or older than `tolerance` seconds.
+    """
+    parts = dict(item.split("=", 1) for item in signature.split(",") if "=" in item)
+    timestamp = parts.get("t", "")
+    expected = hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected.encode(), parts.get("v1", "").encode()):
+        raise ValueError("Webhook signature does not match")
+    if abs(time.time() - int(timestamp)) > tolerance:
+        raise ValueError("Webhook is too old")
+    return json.loads(body)
+
+
+def _given(**values: Any) -> dict[str, Any]:
+    """Only the arguments the caller set, so the API applies its own defaults."""
+    return {key: value for key, value in values.items() if value is not None}
 
 
 class Agentline:
@@ -239,6 +270,123 @@ class Agentline:
             for n in resp["numbers"]
         ]
 
+    def lookup_number(self, phone_number: str) -> dict:
+        """Carrier and line type of any phone number."""
+        return self._request("GET", f"/v1/numbers/lookup/{phone_number}")
+
+    def setup_number(self, phone_number: str) -> dict:
+        """Connect a number to voice and messaging again if its first setup did not finish."""
+        return self._request("POST", f"/v1/numbers/{phone_number}/setup")
+
+    # ── Agents ───────────────────────────────────────────────────────
+
+    def create_agent(self, name: str, system_prompt: str, **settings: Any) -> dict:
+        """Save an agent. Optional settings: description, first_message, voice,
+        model_tier ("fast", "balanced", "best"), voice_mode ("hosted" or
+        "webhook"), transfer_number, voicemail_message, max_call_seconds,
+        record_calls.
+        """
+        return self._request("POST", "/v1/agents", json={"name": name, "system_prompt": system_prompt, **settings})
+
+    def list_agents(self) -> list[dict]:
+        return self._request("GET", "/v1/agents")["agents"]
+
+    def get_agent(self, agent_id: str) -> dict:
+        return self._request("GET", f"/v1/agents/{agent_id}")
+
+    def update_agent(self, agent_id: str, **settings: Any) -> dict:
+        """Change only the settings you pass. None clears an optional one."""
+        return self._request("PATCH", f"/v1/agents/{agent_id}", json=settings)
+
+    def delete_agent(self, agent_id: str) -> dict:
+        """Delete an agent. Its numbers are kept but stop answering calls."""
+        return self._request("DELETE", f"/v1/agents/{agent_id}")
+
+    def attach_number(self, agent_id: str, phone_number: str) -> dict:
+        """Have an agent answer calls to one of your numbers."""
+        return self._request("PUT", f"/v1/agents/{agent_id}/numbers/{phone_number}")
+
+    def detach_number(self, agent_id: str, phone_number: str) -> dict:
+        return self._request("DELETE", f"/v1/agents/{agent_id}/numbers/{phone_number}")
+
+    # ── Conversations and contacts ───────────────────────────────────
+
+    def list_conversations(self, phone_number: str | None = None, participant: str | None = None,
+                           limit: int = 50) -> list[dict]:
+        """SMS conversations, most recent first."""
+        return self._request("GET", "/v1/conversations", params=_given(
+            phone_number=phone_number, participant=participant, limit=limit))["conversations"]
+
+    def get_conversation_messages(self, conversation_id: str, limit: int = 50, before: str | None = None) -> list[dict]:
+        return self._request("GET", f"/v1/conversations/{conversation_id}/messages",
+                             params=_given(limit=limit, before=before))["messages"]
+
+    def update_conversation(self, conversation_id: str, metadata: dict) -> dict:
+        return self._request("PATCH", f"/v1/conversations/{conversation_id}", json={"metadata": metadata})
+
+    def create_contact(self, phone_number: str, name: str, email: str | None = None, notes: str | None = None,
+                       metadata: dict | None = None) -> dict:
+        return self._request("POST", "/v1/contacts", json=_given(
+            phone_number=phone_number, name=name, email=email, notes=notes, metadata=metadata))
+
+    def list_contacts(self, query: str = "", limit: int = 50) -> list[dict]:
+        return self._request("GET", "/v1/contacts", params={"q": query, "limit": limit})["contacts"]
+
+    def update_contact(self, contact_id: str, **changes: Any) -> dict:
+        return self._request("PATCH", f"/v1/contacts/{contact_id}", json=changes)
+
+    def delete_contact(self, contact_id: str) -> dict:
+        return self._request("DELETE", f"/v1/contacts/{contact_id}")
+
+    # ── Webhooks ─────────────────────────────────────────────────────
+
+    def set_webhook(self, url: str, events: list[str] | None = None, agent_id: str | None = None) -> dict:
+        """Send events to `url`: the account default, or one agent's own.
+
+        The result has `secret` only the first time. Keep it for `verify_webhook`.
+        """
+        return self._request("PUT", "/v1/webhooks", json=_given(url=url, events=events), params=_given(agent_id=agent_id))
+
+    def list_webhooks(self) -> list[dict]:
+        return self._request("GET", "/v1/webhooks")["webhooks"]
+
+    def delete_webhook(self, agent_id: str | None = None) -> dict:
+        return self._request("DELETE", "/v1/webhooks", params=_given(agent_id=agent_id))
+
+    def rotate_webhook_secret(self, agent_id: str | None = None) -> dict:
+        return self._request("POST", "/v1/webhooks/rotate-secret", params=_given(agent_id=agent_id))
+
+    def test_webhook(self, agent_id: str | None = None) -> dict:
+        return self._request("POST", "/v1/webhooks/test", params=_given(agent_id=agent_id))
+
+    def list_webhook_deliveries(self, status: str | None = None, limit: int = 50) -> list[dict]:
+        return self._request("GET", "/v1/webhooks/deliveries", params=_given(status=status, limit=limit))["deliveries"]
+
+    def retry_webhook_delivery(self, delivery_id: str) -> dict:
+        return self._request("POST", f"/v1/webhooks/deliveries/{delivery_id}/retry")
+
+    # ── Verifying other people's numbers ─────────────────────────────
+
+    def start_verification(self, from_: str, to: str, brand: str | None = None) -> dict:
+        """Text a one-time code to a person. Check what they type with `check_verification`."""
+        return self._request("POST", "/v1/verify", json=_given(from_number=from_, to_number=to, brand=brand))
+
+    def check_verification(self, verification_id: str, code: str) -> bool:
+        return self._request("POST", f"/v1/verify/{verification_id}/check", json={"code": code})["status"] == "verified"
+
+    # ── Account ──────────────────────────────────────────────────────
+
+    def get_account(self) -> dict:
+        return self._request("GET", "/v1/account")
+
+    def get_readiness(self) -> dict:
+        """What works right now, and the next step for anything that doesn't."""
+        return self._request("GET", "/v1/account/readiness")
+
+    def get_usage(self, by: str | None = None) -> dict:
+        """This month's usage. `by` can be "daily", "monthly", "by-number" or "by-agent"."""
+        return self._request("GET", "/v1/usage" + (f"/{by}" if by else ""))
+
     # ── Messages ─────────────────────────────────────────────────────
 
     def get_messages(self, phone_number: str, limit: int = 20) -> list[SMSMessage]:
@@ -246,13 +394,11 @@ class Agentline:
         resp = self._request("GET", f"/v1/messages/{phone_number}", params={"limit": limit})
         return [self._message_from_dict(SMSMessage, m) for m in resp["messages"]]
 
-    def send_sms(self, from_: str, to: str, body: str) -> dict:
-        """Send an outbound SMS."""
-        return self._request("POST", "/v1/messages/send", json={
-            "from_number": from_,
-            "to_number": to,
-            "body": body,
-        })
+    def send_sms(self, from_: str, to: str, body: str = "", media_urls: list[str] | None = None,
+                 dry_run: bool = False) -> dict:
+        """Send an SMS, or an MMS with public https `media_urls`. `dry_run` only checks the request."""
+        return self._request("POST", "/v1/messages/send", json=_given(
+            from_number=from_, to_number=to, body=body, media_urls=media_urls, dry_run=dry_run or None))
 
     # ── 2FA / Verification code capture ──────────────────────────────
 
@@ -347,103 +493,113 @@ class Agentline:
 
     def make_call(
         self,
-        from_: str,
-        to: str,
-        prompt: str,
-        voice: str = "aura-asteria-en",
+        from_: str | None = None,
+        to: str | None = None,
+        prompt: str | None = None,
+        voice: str | None = None,
         first_message: str | None = None,
-        llm_model: str = "claude-sonnet-4-20250514",
-        max_duration_seconds: int = 300,
+        llm_model: str | None = None,
+        max_duration_seconds: int | None = None,
         wait: bool = True,
         poll_interval: float = 2.0,
         wait_timeout: float | None = None,
+        *,
+        agent_id: str | None = None,
+        variables: dict[str, str] | None = None,
+        transfer_number: str | None = None,
+        detect_voicemail: bool | None = None,
+        voicemail_message: str | None = None,
+        record: bool | None = None,
+        metadata: dict | None = None,
     ) -> "CallResult":
         """Place an outbound AI voice call.
 
+        Pass `to` and either `agent_id`, or both `from_` and `prompt`.
+
         Args:
-            from_: Your provisioned phone number.
+            from_: Your phone number. Defaults to the agent's number.
             to: The number to call.
-            prompt: System prompt for the AI voice agent.
-            voice: Deepgram TTS voice (e.g. "aura-asteria-en", "aura-orion-en").
+            prompt: Instructions for the AI voice agent.
+            voice: A voice from `list_voices()`.
             first_message: What the AI says when the call connects.
-            llm_model: Claude model for conversation.
-            max_duration_seconds: Max call duration.
-            wait: If True, blocks until call completes and returns transcript.
-            poll_interval: Seconds between status polls when wait=True.
-            wait_timeout: Client deadline; defaults to max call duration plus 60 seconds.
-
-        Returns:
-            CallResult with status, transcript, and summary.
-
-        Usage::
-
-            result = agent.make_call(
-                from_="+18005551234",
-                to="+15551234567",
-                prompt="You are a medical records coordinator...",
-                first_message="Hi, this is Sarah from Dr. Smith's office.",
-            )
-            print(result.transcript)
+            llm_model: "fast" (default), "balanced" or "best".
+            max_duration_seconds: Longest call; 300 seconds by default.
+            wait: If True, blocks until the call ends and returns the transcript.
+            poll_interval: Seconds between status checks when wait=True.
+            wait_timeout: Client deadline; defaults to the longest call plus 60 seconds.
+            agent_id: Use a saved agent's settings; other arguments override them.
+            variables: Fills {{name}} placeholders in the prompt and messages.
+            transfer_number: A person the AI can transfer the call to.
+            detect_voicemail: Hang up if a machine answers.
+            voicemail_message: Leave this message if a machine answers.
+            record: Record the call. Get the consent the law requires first.
+            metadata: Your own data, returned with the call and its events.
         """
+        if not to or not (agent_id or (from_ and prompt)):
+            raise ValueError("Pass to, and either agent_id or both from_ and prompt")
         if wait and (poll_interval <= 0 or (wait_timeout is not None and wait_timeout <= 0)):
             raise ValueError("poll_interval and wait_timeout must be positive")
-        resp = self._request("POST", "/v1/calls", json={
-            "from_number": from_,
-            "to_number": to,
-            "prompt": prompt,
-            "voice": voice,
-            "first_message": first_message,
-            "llm_model": llm_model,
-            "max_duration_seconds": max_duration_seconds,
-        })
-
-        call_id = resp["id"]
-
+        placed = self._request("POST", "/v1/calls", json=_given(
+            from_number=from_, to_number=to, prompt=prompt, voice=voice, first_message=first_message,
+            llm_model=llm_model, max_duration_seconds=max_duration_seconds, agent_id=agent_id, variables=variables,
+            transfer_number=transfer_number, detect_voicemail=detect_voicemail, voicemail_message=voicemail_message,
+            record=record, metadata=metadata))
+        call_id = placed["id"]
         if not wait:
-            return CallResult(
-                id=call_id,
-                status=resp["status"],
-                from_number=from_,
-                to_number=to,
-            )
+            return self._call_from_dict({"from_number": from_, "to_number": to, **placed})
 
-        # Poll until call completes
-        terminal_states = {"completed", "failed", "no_answer", "busy", "canceled", "cancelled"}
-        deadline = time.monotonic() + (wait_timeout if wait_timeout is not None else max_duration_seconds + 60)
-
+        longest = max_duration_seconds or (3600 if agent_id else 300)
+        deadline = time.monotonic() + (wait_timeout if wait_timeout is not None else longest + 60)
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise AgentlineError(f"Timed out waiting for call {call_id}; use get_call() to check its status")
-            time.sleep(min(poll_interval, remaining))
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise AgentlineError(f"Timed out waiting for call {call_id}; use get_call() to check its status")
+            for pause in (True, False):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AgentlineError(f"Timed out waiting for call {call_id}; use get_call() to check its status")
+                if pause:
+                    time.sleep(min(poll_interval, remaining))
             status = self._request("GET", f"/v1/calls/{call_id}", timeout=remaining)
-
-            if status["status"] in terminal_states:
-                return CallResult(
-                    id=call_id,
-                    status=status["status"],
-                    from_number=from_,
-                    to_number=to,
-                    duration_seconds=status.get("duration_seconds"),
-                    transcript=status.get("transcript"),
-                    summary=status.get("summary"),
-                )
+            if status["status"] in ENDED_CALL_STATUSES:
+                return self._call_from_dict(status)
 
     def get_call(self, call_id: str) -> "CallResult":
         """Get the status and transcript of a call."""
-        status = self._request("GET", f"/v1/calls/{call_id}")
-        return CallResult(
-            id=call_id,
-            status=status["status"],
-            from_number=status["from_number"],
-            to_number=status["to_number"],
-            duration_seconds=status.get("duration_seconds"),
-            transcript=status.get("transcript"),
-            summary=status.get("summary"),
-        )
+        return self._call_from_dict(self._request("GET", f"/v1/calls/{call_id}"))
+
+    @staticmethod
+    def _call_from_dict(call: dict) -> "CallResult":
+        return CallResult(**{f.name: call.get(f.name) for f in fields(CallResult)})
+
+    def list_calls(self, limit: int = 50, status: str | None = None, direction: str | None = None,
+                   agent_id: str | None = None, before: str | None = None) -> list[dict]:
+        """Recent calls. `direction` is "inbound" or "outbound"."""
+        return self._request("GET", "/v1/calls", params=_given(
+            limit=limit, status=status, direction=direction, agent_id=agent_id, before=before))["calls"]
+
+    def stream_transcript(self, call_id: str) -> Iterator[dict]:
+        """Yield each line of a live call as it is spoken: {"role", "content", "timestamp"}."""
+        event = None
+        with self._client.stream("GET", f"/v1/calls/{call_id}/transcript/stream", timeout=310) as resp:
+            if resp.status_code >= 400:
+                resp.read()
+                raise AgentlineError(f"API error {resp.status_code}: {resp.text}", resp.status_code, resp)
+            for line in resp.iter_lines():
+                if line.startswith("event: "):
+                    event = line[7:]
+                elif line.startswith("data: "):
+                    if event == "end":
+                        return
+                    yield json.loads(line[6:])
+
+    def get_recording(self, call_id: str) -> list[dict]:
+        """Short-lived download links for a recorded call."""
+        return self._request("GET", f"/v1/calls/{call_id}/recording")["recordings"]
+
+    def transfer_call(self, call_id: str, to: str | None = None) -> dict:
+        """Connect a live call to a person."""
+        return self._request("POST", f"/v1/calls/{call_id}/transfer", json=_given(to_number=to))
+
+    def list_voices(self) -> list[dict]:
+        return self._request("GET", "/v1/voices")["voices"]
 
     def hangup(self, call_id: str) -> dict:
         """Hang up an active call."""
