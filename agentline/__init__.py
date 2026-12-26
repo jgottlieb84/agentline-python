@@ -31,7 +31,7 @@ __all__ = [
     "EmailMessageResult",
 ]
 
-DEFAULT_BASE_URL = "https://api.agentline.dev"
+DEFAULT_BASE_URL = "https://www.agentline.co"
 DEFAULT_TIMEOUT = 120.0
 
 
